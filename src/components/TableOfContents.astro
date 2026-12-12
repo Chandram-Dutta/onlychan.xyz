@@ -7,8 +7,9 @@ interface Props {
 
 const { headings } = Astro.props;
 const toc = headings.filter(
-    (heading) => heading.depth === 2 || heading.depth === 3,
+    (heading) => heading.depth >= 2 && heading.depth <= 4,
 );
+const popoverIndent: Record<number, string | undefined> = { 3: "pl-4", 4: "pl-8" };
 ---
 
 {toc.length > 0 && (
@@ -35,7 +36,7 @@ const toc = headings.filter(
                 </p>
                 <ul class="space-y-1 text-sm">
                     {toc.map((heading) => (
-                        <li class={heading.depth === 3 ? "pl-4" : undefined}>
+                        <li class={popoverIndent[heading.depth]}>
                             <a
                                 href={`#${heading.slug}`}
                                 class="toc-popover-link touch-target py-1"
@@ -59,6 +60,7 @@ const toc = headings.filter(
                             class:list={[
                                 "toc-link",
                                 heading.depth === 3 && "toc-link-nested",
+                                heading.depth === 4 && "toc-link-nested-2",
                             ]}
                         >
                             {heading.text}
@@ -161,6 +163,11 @@ const toc = headings.filter(
         font-size: 0.8rem;
     }
 
+    .toc-link-nested-2 {
+        padding-left: 3rem;
+        font-size: 0.8rem;
+    }
+
     .toc-link:is(:hover, :focus-visible) {
         color: var(--color-rose-400);
     }
@@ -193,7 +200,7 @@ const toc = headings.filter(
         linksById.set(id, group);
     }
     const headings = Array.from(
-        document.querySelectorAll<HTMLElement>(".blog-content :is(h2, h3)[id]"),
+        document.querySelectorAll<HTMLElement>(".blog-content :is(h2, h3, h4)[id]"),
     ).filter((heading) => linksById.has(heading.id));
 
     if (headings.length > 0) {

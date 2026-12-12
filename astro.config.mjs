@@ -13,6 +13,10 @@ export default defineConfig({
   site: "https://onlychan.xyz",
   integrations: [mdx()],
   markdown: {
+    shikiConfig: {
+      // Shiki has no Metal grammar; the Metal Shading Language is C++-based.
+      langAlias: { metal: "cpp" },
+    },
     processor: unified({
       remarkPlugins: [remarkMath, remarkBlog],
       rehypePlugins: [

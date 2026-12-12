@@ -1,0 +1,321 @@
+---
+/**
+ * Log-log line chart of benchmark timings (ms) against element count.
+ * Drawn client-side so text stays a readable size at any width; the
+ * post's markdown table is the no-JS / screen-reader view of the same data.
+ */
+interface Row {
+  elements: number;
+  cpu: number;
+  gpu: number;
+  total: number;
+}
+
+interface Props {
+  rows: Row[];
+  title?: string;
+}
+
+const { rows, title = "Time to add two arrays, by array size" } = Astro.props;
+---
+
+<figure class="bc" data-benchmark-chart data-rows={JSON.stringify(rows)}>
+  <div class="bc-head">
+    <div class="bc-title">{title}</div>
+    <div class="bc-subtitle">milliseconds · log scale on both axes · lower is faster</div>
+  </div>
+  <div class="bc-plot" data-plot>
+    <div class="bc-tooltip" data-tooltip hidden></div>
+  </div>
+</figure>
+
+<script>
+  interface Row {
+    elements: number;
+    cpu: number;
+    gpu: number;
+    total: number;
+  }
+
+  // Validated categorical slots 1-3 (dark surface #18181b).
+  const SERIES = [
+    { key: "cpu", name: "CPU", color: "#338ced" },
+    { key: "gpu", name: "GPU", color: "#e76624" },
+    { key: "total", name: "Total GPU", color: "#00a888" },
+  ] as const;
+
+  const INK = { text: "#d4d4d8", muted: "#a1a1aa", grid: "#2c2c31", axis: "#52525b" };
+  const SURFACE = "#18181b";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function svg<K extends keyof SVGElementTagNameMap>(
+    tag: K,
+    attrs: Record<string, string | number>,
+    text?: string,
+  ): SVGElementTagNameMap[K] {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function formatElements(n: number) {
+    if (n >= 1 << 20) return `${n / (1 << 20)}M`;
+    if (n >= 1 << 10) return `${n / (1 << 10)}K`;
+    return String(n);
+  }
+
+  const formatMs = (v: number) => v.toLocaleString("en-US", { maximumFractionDigits: 4 });
+
+  function setup(root: HTMLElement) {
+    if (root.dataset.ready) return;
+    root.dataset.ready = "true";
+
+    const rows: Row[] = JSON.parse(root.dataset.rows ?? "[]");
+    const plot = root.querySelector<HTMLElement>("[data-plot]")!;
+    const tooltip = root.querySelector<HTMLElement>("[data-tooltip]")!;
+    if (!rows.length) return;
+
+    const values = rows.flatMap((row) => SERIES.map((s) => row[s.key]));
+    const yMin = Math.floor(Math.log10(Math.min(...values)));
+    const yMax = Math.ceil(Math.log10(Math.max(...values)));
+    const xMin = Math.log2(rows[0].elements);
+    const xMax = Math.log2(rows[rows.length - 1].elements);
+
+    function render() {
+      const width = plot.clientWidth;
+      const height = width < 480 ? 260 : 300;
+      const m = { top: 12, right: 92, bottom: 30, left: 52 };
+      const pad = 8;
+      const x0 = m.left + pad;
+      const x1 = width - m.right;
+      const y0 = height - m.bottom - pad;
+      const y1 = m.top;
+      const x = (n: number) => x0 + ((Math.log2(n) - xMin) / (xMax - xMin)) * (x1 - x0);
+      const y = (v: number) => y0 - ((Math.log10(v) - yMin) / (yMax - yMin)) * (y0 - y1);
+
+      const chart = svg("svg", {
+        width,
+        height,
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label":
+          "Line chart of time against array size for CPU, GPU kernel time and total GPU time. The same data is in the table above.",
+      });
+
+      // Recessive grid: one hairline per decade, labelled on the left.
+      for (let d = yMin; d <= yMax; d++) {
+        const gy = y(10 ** d);
+        chart.append(
+          svg("line", { x1: m.left, x2: x1, y1: gy, y2: gy, stroke: INK.grid, "stroke-width": 1 }),
+          svg(
+            "text",
+            { x: m.left - 8, y: gy, "text-anchor": "end", "dominant-baseline": "middle", fill: INK.muted, class: "bc-tick" },
+            formatMs(10 ** d),
+          ),
+        );
+      }
+      chart.append(
+        svg("line", { x1: m.left, x2: x1, y1: y0 + pad, y2: y0 + pad, stroke: INK.axis, "stroke-width": 1 }),
+      );
+      for (const row of rows) {
+        chart.append(
+          svg(
+            "text",
+            { x: x(row.elements), y: height - 10, "text-anchor": "middle", fill: INK.muted, class: "bc-tick" },
+            formatElements(row.elements),
+          ),
+        );
+      }
+
+      const crosshair = svg("line", {
+        y1: y1,
+        y2: y0 + pad,
+        stroke: INK.axis,
+        "stroke-width": 1,
+        visibility: "hidden",
+      });
+      chart.append(crosshair);
+
+      const labels: { y: number; name: string; color: string }[] = [];
+      for (const s of SERIES) {
+        const d = rows
+          .map((row, i) => `${i ? "L" : "M"}${x(row.elements).toFixed(1)},${y(row[s.key]).toFixed(1)}`)
+          .join("");
+        chart.append(
+          svg("path", { d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }),
+        );
+        for (const row of rows) {
+          chart.append(
+            svg("circle", { cx: x(row.elements), cy: y(row[s.key]), r: 4, fill: s.color, stroke: SURFACE, "stroke-width": 2 }),
+          );
+        }
+        const last = rows[rows.length - 1];
+        labels.push({ y: y(last[s.key]), name: s.name, color: s.color });
+      }
+
+      // Direct labels at the line ends, nudged apart so they never overlap.
+      labels.sort((a, b) => a.y - b.y);
+      for (let i = 1; i < labels.length; i++) {
+        labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 15);
+      }
+      for (const label of labels) {
+        chart.append(
+          svg(
+            "text",
+            { x: x1 + 10, y: label.y, "dominant-baseline": "middle", fill: INK.text, class: "bc-label" },
+            label.name,
+          ),
+        );
+      }
+
+      // Hover layer: nearest array size wins; the hit area is the whole plot.
+      const hit = svg("rect", { x: m.left, y: y1, width: x1 - m.left + pad, height: y0 + pad - y1, fill: "transparent" });
+      chart.append(hit);
+
+      function show(event: PointerEvent) {
+        const box = chart.getBoundingClientRect();
+        const px = event.clientX - box.left;
+        let index = 0;
+        for (let i = 1; i < rows.length; i++) {
+          if (Math.abs(x(rows[i].elements) - px) < Math.abs(x(rows[index].elements) - px)) index = i;
+        }
+        const row = rows[index];
+        const cx = x(row.elements);
+        crosshair.setAttribute("x1", String(cx));
+        crosshair.setAttribute("x2", String(cx));
+        crosshair.setAttribute("visibility", "visible");
+
+        const heading = document.createElement("div");
+        heading.className = "bc-tooltip-title";
+        heading.textContent = `${row.elements.toLocaleString("en-US")} elements`;
+        const lines = [...SERIES]
+          .sort((a, b) => row[b.key] - row[a.key])
+          .map((s) => {
+            const line = document.createElement("div");
+            line.className = "bc-tooltip-row";
+            const swatch = document.createElement("i");
+            swatch.style.background = s.color;
+            const name = document.createElement("span");
+            name.textContent = s.name;
+            const value = document.createElement("b");
+            value.textContent = `${formatMs(row[s.key])} ms`;
+            line.append(swatch, name, value);
+            return line;
+          });
+        tooltip.replaceChildren(heading, ...lines);
+        tooltip.hidden = false;
+        const left = cx + 12 + tooltip.offsetWidth > width ? cx - 12 - tooltip.offsetWidth : cx + 12;
+        tooltip.style.left = `${Math.max(0, left)}px`;
+        tooltip.style.top = `${y1}px`;
+      }
+
+      function hide() {
+        crosshair.setAttribute("visibility", "hidden");
+        tooltip.hidden = true;
+      }
+
+      hit.addEventListener("pointermove", show);
+      hit.addEventListener("pointerdown", show);
+      hit.addEventListener("pointerleave", hide);
+
+      plot.querySelector("svg")?.remove();
+      plot.prepend(chart);
+    }
+
+    let lastWidth = 0;
+    new ResizeObserver(() => {
+      if (plot.clientWidth === lastWidth) return;
+      lastWidth = plot.clientWidth;
+      render();
+    }).observe(plot);
+  }
+
+  document.querySelectorAll<HTMLElement>("[data-benchmark-chart]").forEach(setup);
+</script>
+
+<style is:global>
+  .bc {
+    margin-block: 2rem;
+    padding: 1rem;
+    border: 1px solid var(--color-zinc-700, #3f3f46);
+    border-radius: 0.5rem;
+    background: #18181b;
+  }
+
+  .bc-head {
+    margin-bottom: 0.75rem;
+  }
+
+  .bc-title {
+    color: var(--color-zinc-100, #f4f4f5);
+    font-size: 0.9rem;
+  }
+
+  .bc-subtitle {
+    color: var(--color-zinc-400, #a1a1aa);
+    font-size: 0.75rem;
+  }
+
+  .bc-plot {
+    position: relative;
+    min-height: 260px;
+  }
+
+  .bc-plot svg {
+    display: block;
+    overflow: visible;
+    touch-action: pan-y;
+  }
+
+  .bc-tick {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bc-label {
+    font-size: 12px;
+  }
+
+  .bc-tooltip {
+    position: absolute;
+    z-index: 2;
+    min-width: 11rem;
+    padding: 0.5rem 0.65rem;
+    border: 1px solid var(--color-zinc-700, #3f3f46);
+    border-radius: 0.375rem;
+    background: var(--color-zinc-850, #202023);
+    font-size: 0.75rem;
+    line-height: 1.6;
+    pointer-events: none;
+  }
+
+  .bc-tooltip[hidden] {
+    display: none;
+  }
+
+  .bc-tooltip-title {
+    margin-bottom: 0.2rem;
+    color: var(--color-zinc-100, #f4f4f5);
+  }
+
+  .bc-tooltip-row {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--color-zinc-400, #a1a1aa);
+  }
+
+  .bc-tooltip-row i {
+    width: 0.6rem;
+    height: 2px;
+    border-radius: 1px;
+  }
+
+  .bc-tooltip-row b {
+    color: var(--color-zinc-100, #f4f4f5);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
