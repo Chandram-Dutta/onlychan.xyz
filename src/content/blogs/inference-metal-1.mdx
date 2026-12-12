@@ -1,0 +1,224 @@
+---
+title: "Inference Engineering on Metal - Part 1"
+description: "First "
+pubDate: 2026-12-12
+tags: ["inference", "metal", "swift"]
+---
+
+import ThreadExplorer from "../../components/ThreadExplorer.astro";
+import BenchmarkChart from "../../components/BenchmarkChart.astro";
+
+# What is Inference Engineering?
+
+Inference engineering is the practice of making AI models run fast, cheap, and reliable when they're actually being used, not when they're being trained.
+
+Hardware plays a huge role in inference engineering, and it's prolly the trickiest and most rewarding part of the process.
+
+In this (hopefully multi-part) series of blog, I'll explore inference engineering on Apple Silicon using Metal and Swift
+
+# The absolute basics
+
+I mean this is pretty much a known fact that GPUs execute code in parallel. Now this is obv by principle as CPUs can run things in parallel too, across multiple cores and with SIMD instructions, but that’s a topic for another day.
+
+![A CPU processes elements one after another, while a GPU adds four pairs of numbers at once, one pair per thread](/images/in-1/inference_metal_cpu_vs_gpu.png)
+
+# Metal
+
+Metal is Apple's low-level API for programming the GPU, basically Apple's version of CUDA. You write GPU code (kernels) in the Metal Shading Language, a C++ based language. We will use Swift to run the Metal kernels.
+
+## The Metal execution model
+
+We gotta know some terms before moving on to the code.
+
+- `MTLDevice` -> Represents the GPU
+- `MTLBuffer` -> Memory accessible to the GPU
+- `MTLLibrary` -> Compiled GPU functions
+- `MTLComputePipelineState` -> Executable compute pipeline
+- `MTLCommandQueue` -> Submission queue for GPU work
+- `MTLCommandBuffer` -> Contains commands to execute
+- `MTLComputeCommandEncoder` -> Encodes compute operations
+
+The CPU directly doesn't call the GPU. It first prepares the resources, encodes the work into a command buffer and submits that buffer to the command queue. It can then wait for the GPU to finish and read the output from the result buffer.
+
+![The Metal execution flow: the CPU (Swift) allocates buffers, compiles the kernel, binds resources and encodes the dispatch; command buffers go into the command queue; the GPU runs the Metal kernels; the CPU reads the result buffer after the GPU finishes.](/images/in-1/metal_execution_flow.png)
+
+## Threads, SIMD Groups and threadgroups
+
+When you run a kernel, the GPU runs many copies of it at once. Say we're adding two arrays of 100 numbers:
+
+- **Thread**: one copy of the kernel. Every thread runs the same code but gets its own ID, and uses that ID to pick its piece of work. Thread 5 computes `c[5] = a[5] + b[5]`, thread 6 computes `c[6] = a[6] + b[6]`, and so on.
+- **SIMD-group**: the GPU doesn't run threads one by one. It runs them in packs of 32, all doing the exact same instruction at the same time, each on its own data. So threads 0–31 all do their addition together, in one step.
+- **Threadgroup**: a bigger batch of threads (you pick the size) that runs on the same GPU core. Threads in a threadgroup can share a small, very fast chunk of memory and wait for each other. That's handy when threads need each other's results, like when summing a whole array.
+
+Play around with the sliders below and click any square to see its IDs.
+
+<ThreadExplorer />
+
+# Our First Kernel
+
+Now lets setup our project in swift to write our first metal kernel. We will create a new swift executable project.
+
+```bash
+swift package init --type executable
+```
+
+Under `Sources/<project name>/Kernels`, we will write our first kernel `add.metal`.
+
+```metal
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void vector_add(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    uint id [[thread_position_in_grid]]
+) {
+    c[id] = a[id] + b[id];
+}
+```
+
+I think its a pretty straightforward code. `thread_position_in_grid` is basically the ID of the thread in the grid.
+
+## The Swift shenanigans
+
+### The Pipeline
+
+This function loads the metal source, compiles it making it ready to run on the GPU
+
+```swift
+static func makePipeline(device: MTLDevice, resource: String, function: String)
+    -> MTLComputePipelineState
+{
+    let url = Bundle.module.url(forResource: resource, withExtension: "metal")!
+    let source = try! String(contentsOf: url, encoding: .utf8)
+    let library = try! device.makeLibrary(source: source, options: nil)
+    let function = library.makeFunction(name: function)!
+    return try! device.makeComputePipelineState(function: function)
+}
+```
+
+### Add function
+
+This is where everything from the execution model comes together. The function:
+
+1. **Builds the pipeline** for our `vector_add` kernel.
+2. **Creates three buffers**: `a` and `b` are copied in, and `c` is left empty for the result. `.storageModeShared` means the CPU and GPU share the same memory, so nothing gets copied back and forth later.
+3. **Encodes the work**: it tells the encoder which pipeline to use and which buffer goes where. `index: 0` here matches `[[buffer(0)]]` in the kernel.
+4. **Dispatches the threads**: one thread per element, in threadgroups of `threadExecutionWidth` threads (32 on Apple GPUs, so one SIMD-group each).
+5. **Commits and waits** for the GPU to finish, then reads `c` straight out of the buffer.
+
+```swift
+static func add(a: [Float], b: [Float], device: MTLDevice, queue: MTLCommandQueue) -> [Float] {
+    let pipeline = makePipeline(device: device, resource: "add", function: "vector_add")
+
+    let count = a.count
+    let byteCount = count * MemoryLayout<Float>.stride
+
+    let bufferA = device.makeBuffer(bytes: a, length: byteCount, options: .storageModeShared)!
+    let bufferB = device.makeBuffer(bytes: b, length: byteCount, options: .storageModeShared)!
+    let bufferC = device.makeBuffer(length: byteCount, options: .storageModeShared)!
+
+    let commandBuffer = queue.makeCommandBuffer()!
+    let encoder = commandBuffer.makeComputeCommandEncoder()!
+
+    encoder.setComputePipelineState(pipeline)
+    encoder.setBuffer(bufferA, offset: 0, index: 0)
+    encoder.setBuffer(bufferB, offset: 0, index: 1)
+    encoder.setBuffer(bufferC, offset: 0, index: 2)
+
+    let gridSize = MTLSize(width: count, height: 1, depth: 1)
+    let groupSize = MTLSize(
+        width: min(pipeline.threadExecutionWidth, count), height: 1, depth: 1)
+    encoder.dispatchThreads(gridSize, threadsPerThreadgroup: groupSize)
+    encoder.endEncoding()
+
+    commandBuffer.commit()
+    commandBuffer.waitUntilCompleted()
+
+    guard commandBuffer.status == .completed else {
+        fatalError("GPU execution failed: \(String(describing: commandBuffer.error))")
+    }
+
+    let pointer = bufferC.contents().bindMemory(to: Float.self, capacity: count)
+    return Array(UnsafeBufferPointer(start: pointer, count: count))
+}
+```
+
+### Running the function
+
+Now we just need a GPU and a queue to send work to:
+
+1. **`MTLCreateSystemDefaultDevice()`** gives us the GPU as an `MTLDevice`.
+2. **`makeCommandQueue()`** creates the queue our command buffers go into. You usually make one and reuse it.
+3. **Calling `add`** with two small arrays sends the work to the GPU and prints the result.
+
+```swift
+let device = MTLCreateSystemDefaultDevice()!
+let queue = device.makeCommandQueue()!
+
+print("device: \(device.name)")
+
+let a: [Float] = [1, 2, 3, 4, 5]
+let b: [Float] = [5, 4, 3, 2, 1]
+
+print(add(a: a, b: b, device: device, queue: queue))
+```
+
+You should see something like this (the device name depends on your Mac):
+
+```
+device: Apple M2
+[6.0, 6.0, 6.0, 6.0, 6.0]
+```
+
+With only 5 elements, this runs as a single threadgroup of 5 threads, so 27 of the 32 lanes in its SIMD-group sit idle.
+
+# Benchmarking
+
+Now everything we did was just writing kernels and running them. Inference Engineering is much more than just that. It's about writing efficient kernels and that starts with finding what makes the inference slow. Benchmarking is the first step in that process.
+
+![Timeline of one GPU run. On the CPU row: encode, commit, then a dashed waiting block. On the GPU row: execution starts partway through the CPU's wait. GPU time spans only the execution; end-to-end latency spans everything from encode to the end of the wait.](/images/in-1/gpu_time_vs_e2e_latency.png)
+
+There are two different times we care about.
+
+- **GPU execution time** measures how long the GPU spends executing the command buffer.
+- **End-to-end latency** includes encoding, submission, scheduling, execution and synchronization.
+
+Metal already provides GPU timestamps.
+
+## Results
+
+I ran the same addition on the CPU and the GPU for different array sizes (times in ms). **GPU** is just the kernel, **Total GPU** is the end-to-end latency.
+
+|   Elements |    CPU |   GPU | Total GPU |
+| ---------: | -----: | ----: | --------: |
+|      1,024 | 0.0001 | 0.006 |     0.211 |
+|     65,536 |  0.006 | 0.012 |     0.339 |
+|  1,048,576 |  0.300 | 0.171 |     1.927 |
+|  4,194,304 |  1.606 | 0.624 |     7.780 |
+| 16,777,216 |  7.009 | 2.509 |    34.549 |
+
+<BenchmarkChart
+  rows={[
+    { elements: 1024, cpu: 0.0001, gpu: 0.006, total: 0.211 },
+    { elements: 65536, cpu: 0.006, gpu: 0.012, total: 0.339 },
+    { elements: 1048576, cpu: 0.3, gpu: 0.171, total: 1.927 },
+    { elements: 4194304, cpu: 1.606, gpu: 0.624, total: 7.78 },
+    { elements: 16777216, cpu: 7.009, gpu: 2.509, total: 34.549 },
+  ]}
+/>
+
+## What the numbers tell us
+
+**Small jobs aren't worth it.** Follow the CPU and GPU lines. The CPU wins until around a million elements, and only then does the GPU pull ahead.
+
+**The kernel isn't the slow part.** Now look at Total GPU. It sits above both other lines at every size, so end to end the GPU never beats the CPU. The time goes into the work around the kernel, like copying data in and out of buffers. That's why inference engines load the weights into GPU memory once and leave them there.
+
+**Memory is the limit, not math.** Each addition reads two floats and writes one. On big arrays the kernel levels off at about 80 GB/s of memory traffic: the memory can't feed it any faster, so more threads won't help. This is called **memory-bound**, and it's the same wall LLMs hit, since every new token means reading the model's weights from memory.
+
+# Wrapping up
+
+We wrote a kernel, ran it from Swift and benchmarked it. Writing the kernel was the easy part. The benchmark showed what's actually slow, and it wasn't the kernel but the overhead and the memory.
+
+Thanks for reading!

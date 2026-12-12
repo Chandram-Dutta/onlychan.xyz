@@ -1,0 +1,419 @@
+---
+/**
+ * Interactive explainer for how Metal splits a 1D compute dispatch into
+ * threadgroups, SIMD-groups and threads. Rendered client-side; no framework.
+ */
+interface Props {
+  threads?: number;
+  threadgroupSize?: number;
+}
+
+const { threads = 100, threadgroupSize = 64 } = Astro.props;
+const uid = Math.random().toString(36).slice(2, 8);
+const initialSelected = Math.min(37, threads - 1);
+---
+
+<figure class="tx" data-thread-explorer>
+  <div class="tx-controls">
+    <label class="tx-control">
+      <span class="tx-label">Threads</span>
+      <input type="range" min="1" max="256" step="1" value={threads} data-input="threads" />
+      <output data-output="threads">{threads}</output>
+    </label>
+    <label class="tx-control">
+      <span class="tx-label">Threadgroup size</span>
+      <input
+        type="range"
+        min="16"
+        max="256"
+        step="16"
+        value={threadgroupSize}
+        data-input="tg"
+      />
+      <output data-output="tg">{threadgroupSize}</output>
+    </label>
+    <fieldset class="tx-control tx-mode">
+      <legend class="tx-label">Dispatch</legend>
+      <div class="tx-mode-options">
+        <label>
+          <input type="radio" name={`tx-mode-${uid}`} value="threads" data-input="mode" checked />
+          <code>dispatchThreads</code>
+        </label>
+        <label>
+          <input type="radio" name={`tx-mode-${uid}`} value="threadgroups" data-input="mode" />
+          <code>dispatchThreadgroups</code>
+        </label>
+      </div>
+    </fieldset>
+    <label class="tx-control">
+      <span class="tx-label">Selected thread</span>
+      <input
+        type="range"
+        min="0"
+        max={threads - 1}
+        step="1"
+        value={initialSelected}
+        data-input="selected"
+      />
+      <output data-output="selected">{initialSelected}</output>
+    </label>
+  </div>
+
+  <div class="tx-legend" aria-hidden="true">
+    <span><i class="tx-swatch"></i>thread</span>
+    <span><i class="tx-swatch is-oob"></i>out of bounds</span>
+    <span><i class="tx-swatch is-idle"></i>idle lane</span>
+  </div>
+
+  <div class="tx-grid" data-grid aria-hidden="true"></div>
+
+  <dl class="tx-readout" data-readout></dl>
+</figure>
+
+<script>
+  const SIMD_WIDTH = 32;
+  const HUES = [200, 40, 150, 270];
+
+  function make<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string,
+  ): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function setup(root: HTMLElement) {
+    if (root.dataset.ready) return;
+    root.dataset.ready = "true";
+
+    const pick = <T extends Element>(selector: string) => root.querySelector<T>(selector)!;
+    const threadsInput = pick<HTMLInputElement>('[data-input="threads"]');
+    const tgInput = pick<HTMLInputElement>('[data-input="tg"]');
+    const selectedInput = pick<HTMLInputElement>('[data-input="selected"]');
+    const modeInputs = Array.from(
+      root.querySelectorAll<HTMLInputElement>('[data-input="mode"]'),
+    );
+    const grid = pick<HTMLElement>("[data-grid]");
+    const readout = pick<HTMLElement>("[data-readout]");
+    const output = (name: string) => pick<HTMLOutputElement>(`[data-output="${name}"]`);
+
+    function render() {
+      const n = Number(threadsInput.value);
+      const tg = Number(tgInput.value);
+      const mode = modeInputs.find((input) => input.checked)?.value ?? "threads";
+      const groups = Math.ceil(n / tg);
+      const launched = mode === "threads" ? n : groups * tg;
+
+      selectedInput.max = String(launched - 1);
+      if (Number(selectedInput.value) > launched - 1) {
+        selectedInput.value = String(launched - 1);
+      }
+      const sel = Number(selectedInput.value);
+      const selGroup = Math.floor(sel / tg);
+      const selTid = sel % tg;
+      const selSimd = Math.floor(selTid / SIMD_WIDTH);
+      const selLane = selTid % SIMD_WIDTH;
+
+      output("threads").value = String(n);
+      output("tg").value = String(tg);
+      output("selected").value = String(sel);
+
+      const fragment = document.createDocumentFragment();
+
+      for (let g = 0; g < groups; g++) {
+        // dispatchThreads trims the last threadgroup; dispatchThreadgroups never does.
+        const size = mode === "threads" ? Math.min(tg, n - g * tg) : tg;
+        const simds = Math.ceil(size / SIMD_WIDTH);
+
+        const box = make("div", "tx-tg");
+        box.style.setProperty("--tx-hue", String(HUES[g % HUES.length]));
+        if (g === selGroup) box.classList.add("is-selected");
+        box.append(make("div", "tx-tg-label", `threadgroup ${g}`));
+
+        for (let s = 0; s < simds; s++) {
+          const row = make("div", "tx-simd");
+          if (g === selGroup && s === selSimd) row.classList.add("is-selected");
+          row.append(make("span", "tx-simd-label", `simd ${s}`));
+          const lanes = make("div", "tx-lanes");
+
+          for (let lane = 0; lane < SIMD_WIDTH; lane++) {
+            const tid = s * SIMD_WIDTH + lane;
+            const gid = g * tg + tid;
+            const cell = make("span", "tx-cell");
+            if (tid >= size) {
+              cell.classList.add("is-idle");
+            } else {
+              cell.dataset.gid = String(gid);
+              cell.title = `thread ${gid}`;
+              if (gid >= n) cell.classList.add("is-oob");
+              if (gid === sel) cell.classList.add("is-current");
+            }
+            lanes.append(cell);
+          }
+          row.append(lanes);
+          box.append(row);
+        }
+        fragment.append(box);
+      }
+      grid.replaceChildren(fragment);
+
+      const rows: [string, number][] = [
+        ["thread_position_in_grid", sel],
+        ["threadgroup_position_in_grid", selGroup],
+        ["thread_position_in_threadgroup", selTid],
+        ["simdgroup_index_in_threadgroup", selSimd],
+        ["thread_index_in_simdgroup", selLane],
+      ];
+      readout.replaceChildren(
+        ...rows.flatMap(([name, value]) => {
+          const dt = make("dt");
+          dt.append(make("code", undefined, name));
+          return [dt, make("dd", undefined, String(value))];
+        }),
+      );
+    }
+
+    grid.addEventListener("click", (event) => {
+      const cell = (event.target as HTMLElement).closest<HTMLElement>("[data-gid]");
+      if (!cell) return;
+      selectedInput.value = cell.dataset.gid!;
+      render();
+    });
+    for (const input of [threadsInput, tgInput, selectedInput, ...modeInputs]) {
+      input.addEventListener("input", render);
+    }
+    render();
+  }
+
+  document.querySelectorAll<HTMLElement>("[data-thread-explorer]").forEach(setup);
+</script>
+
+<style is:global>
+  .tx {
+    --tx-zinc-100: var(--color-zinc-100, #f4f4f5);
+    --tx-zinc-400: var(--color-zinc-400, #a1a1aa);
+    --tx-zinc-500: var(--color-zinc-500, #71717a);
+    --tx-zinc-700: var(--color-zinc-700, #3f3f46);
+    --tx-zinc-800: var(--color-zinc-800, #27272a);
+    --tx-zinc-900: var(--color-zinc-900, #18181b);
+    --tx-rose: var(--color-rose-400, #fb7185);
+
+    margin-block: 2rem;
+    padding: 1rem;
+    border: 1px solid var(--tx-zinc-700);
+    border-radius: 0.5rem;
+    background: var(--tx-zinc-900);
+    font-size: 0.8rem;
+    line-height: 1.5;
+  }
+
+  .tx-controls {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+    gap: 1rem 1.5rem;
+  }
+
+  .tx-control {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 0.25rem 0.75rem;
+    min-width: 0;
+  }
+
+  .tx-label {
+    grid-column: 1 / -1;
+    color: var(--tx-zinc-400);
+  }
+
+  .tx input[type="range"] {
+    width: 100%;
+    accent-color: var(--tx-rose);
+  }
+
+  .tx input[type="radio"] {
+    accent-color: var(--tx-rose);
+  }
+
+  .tx output {
+    min-width: 3ch;
+    text-align: right;
+    color: var(--tx-zinc-100);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tx-mode {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .tx-mode legend {
+    margin-bottom: 0.25rem;
+    padding: 0;
+  }
+
+  .tx-mode-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+  }
+
+  .tx-mode-options label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+  }
+
+  .tx-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.25rem;
+    margin-top: 1.25rem;
+    color: var(--tx-zinc-400);
+  }
+
+  .tx-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .tx-swatch {
+    --tx-hue: 200;
+    display: inline-block;
+    width: 0.75rem;
+    height: 0.75rem;
+    border-radius: 2px;
+    background: hsl(var(--tx-hue) 70% 65%);
+  }
+
+
+  .tx-grid {
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .tx-tg {
+    --tx-color: hsl(var(--tx-hue) 70% 65%);
+    padding: 0.5rem;
+    border: 1px solid var(--tx-zinc-700);
+    border-radius: 0.375rem;
+    opacity: 0.5;
+    transition: opacity 120ms ease;
+  }
+
+  .tx-tg.is-selected {
+    border-color: var(--tx-color);
+    opacity: 1;
+  }
+
+  .tx-tg-label {
+    margin-bottom: 0.35rem;
+    color: var(--tx-color);
+  }
+
+  .tx-simd {
+    display: grid;
+    grid-template-columns: 3.5rem 1fr;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.2rem 0.25rem;
+    border-radius: 0.25rem;
+  }
+
+  .tx-simd.is-selected {
+    background: var(--tx-zinc-800);
+  }
+
+  .tx-simd-label {
+    color: var(--tx-zinc-500);
+    white-space: nowrap;
+  }
+
+  .tx-lanes {
+    display: grid;
+    grid-template-columns: repeat(32, minmax(0, 1fr));
+    gap: 2px;
+  }
+
+  .tx-cell {
+    aspect-ratio: 1;
+    border-radius: 2px;
+    background: var(--tx-color);
+    cursor: pointer;
+  }
+
+  .tx-cell.is-oob,
+  .tx-swatch.is-oob {
+    background: repeating-linear-gradient(
+      45deg,
+      var(--tx-rose) 0 2px,
+      transparent 2px 4px
+    );
+    box-shadow: inset 0 0 0 1px var(--tx-rose);
+  }
+
+  .tx-cell.is-idle,
+  .tx-swatch.is-idle {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--tx-zinc-700);
+    cursor: default;
+  }
+
+  .tx-cell.is-current {
+    position: relative;
+    z-index: 1;
+    outline: 2px solid var(--tx-zinc-100);
+    outline-offset: 1px;
+  }
+
+  .tx .tx-readout {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.35rem 1rem;
+    margin: 1rem 0 0;
+    padding-top: 1rem;
+    border-top: 1px solid var(--tx-zinc-700);
+  }
+
+  .tx-readout dd {
+    margin: 0;
+    color: var(--tx-zinc-100);
+    font-variant-numeric: tabular-nums;
+  }
+
+
+
+
+
+  @media (max-width: 40rem) {
+    .tx-simd {
+      grid-template-columns: 1fr;
+      gap: 0.2rem;
+    }
+
+    .tx-lanes {
+      gap: 1px;
+    }
+
+    .tx .tx-readout {
+      grid-template-columns: 1fr;
+      gap: 0 0;
+    }
+
+    .tx-readout dd {
+      margin-bottom: 0.4rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tx-tg {
+      transition: none;
+    }
+  }
+</style>
