@@ -1,0 +1,192 @@
+---
+title: "Inference Engineering on Metal - Part 2"
+description: ""
+pubDate: 2026-12-13
+tags: ["inference", "metal", "swift"]
+---
+
+import BenchmarkChart from "../../components/BenchmarkChart.astro";
+
+# GPU Execution Scheduling
+
+Now imagine a simple implementation of transformer. Every operation independently submits work to the GPU and waits for it to finish. A model with dozens of transformer layers can require hundreds of GPU dispatches per forward pass. Waiting after each operation is not a good execution strategy.
+
+```mermaid
+flowchart LR
+    A[RMSNorm] -->|wait| B[QKV] -->|wait| C[RoPE] -->|wait| D[Attention] -->|wait| E[Out proj] -->|wait| F[Residual]
+    F -->|wait| G[RMSNorm] -->|wait| H[FFN] -->|wait| I[Residual] -->|wait| J([next layer])
+```
+
+Repeated CPU-GPU synchronization introduces unnecessary overhead.
+
+## Command Batching
+
+Command Batching is a technique that groups multiple GPU dispatches into a single command buffer.
+
+In the timelines below, blue is the CPU encoding and committing work, dashed yellow is the CPU waiting, and green is the GPU running a kernel.
+
+### A. Synchronous execution
+
+![Timeline of three dispatches, each committed and waited on separately. The CPU row alternates between a short encode block and a dashed waiting block; the GPU row has one kernel under each wait, with idle gaps in between.](/images/in-2/sync_per_dispatch.png)
+
+Every dispatch gets its own command buffer and its own wait. The GPU sits idle while the CPU encodes the next dispatch, and the CPU sits idle while the GPU runs. They take turns instead of working at the same time.
+
+### B. Asynchronous submission
+
+![Timeline of three dispatches committed in separate command buffers with a single wait at the end. The CPU encodes three short blocks back to back, then waits once; the GPU runs three kernels with small gaps between them.](/images/in-2/wait_once.png)
+
+The CPU still commits each dispatch in its own command buffer, but no longer waits after each one. It waits only once at the end. The GPU starts on the first kernel while the CPU is still encoding the rest. There are still gaps between kernels, because each command buffer is submitted and scheduled on its own.
+
+### C. Batched execution
+
+![Timeline of three dispatches batched into one command buffer. The CPU encodes all three in one long block, commits once and waits once; the GPU runs the three kernels back to back with no gaps.](/images/in-2/command_batching.png)
+
+The CPU encodes all three dispatches into one command buffer, commits it once and waits once. The GPU receives the whole batch together and runs the kernels back to back, with no idle gaps between them. One submission and one synchronization now cover the work that used to need three of each.
+
+# Experimenting with our add kernel
+
+Now we don't have a transformer yet, but we can still try this out with the `vector_add` kernel from part 1. The idea is basically to run the add kernel a bunch of times in a row, where every dispatch uses the output of the one before it, kinda like layers in a model.
+
+## Faking a transformer
+
+We gotta have three buffers for this:
+
+- `x` -> Starts as all zeros
+- `ones` -> All ones
+- `y` -> Empty, for the output
+
+The first dispatch does `y = x + ones`, the next one does `x = y + ones`, and it keeps going back and forth like that. So after N dispatches every number in the result should be N. I check this after every run, so if the GPU ever ran something out of order we'd know.
+
+## The Swift side
+
+`encodeAdd(encoder, step)` is a small helper that sets the buffers for that step and dispatches the kernel. With that, here's the code for all three.
+
+### A. Sync
+
+Waits after every dispatch.
+
+```swift
+for step in 0..<dispatches {
+    let commandBuffer = queue.makeCommandBuffer()!
+    let encoder = commandBuffer.makeComputeCommandEncoder()!
+    encodeAdd(encoder, step)
+    encoder.endEncoding()
+    commandBuffer.commit()
+    commandBuffer.waitUntilCompleted()
+}
+```
+
+### B. Async
+
+Still makes a command buffer for every dispatch, but only waits for the last one.
+
+```swift
+var last: MTLCommandBuffer!
+for step in 0..<dispatches {
+    let commandBuffer = queue.makeCommandBuffer()!
+    let encoder = commandBuffer.makeComputeCommandEncoder()!
+    encodeAdd(encoder, step)
+    encoder.endEncoding()
+    commandBuffer.commit()
+    last = commandBuffer
+}
+last.waitUntilCompleted()
+```
+
+### C. Batched
+
+Puts all the dispatches in one command buffer.
+
+```swift
+let commandBuffer = queue.makeCommandBuffer()!
+let encoder = commandBuffer.makeComputeCommandEncoder()!
+for step in 0..<dispatches {
+    encodeAdd(encoder, step)
+}
+encoder.endEncoding()
+commandBuffer.commit()
+commandBuffer.waitUntilCompleted()
+```
+
+I think it's pretty straightforward. The only difference between the three is where we commit and where we wait.
+
+# Benchmarking
+
+I ran all three with 1, 10, 100 and 1000 dispatches on two array sizes, 1,024 and 1,048,576 elements (times in ms, median of 5 runs on my M2). Hover over the charts to see the exact numbers.
+
+## 1,024 elements
+
+| Dispatches | A. Sync | B. Async | C. Batched |
+| ---------: | ------: | -------: | ---------: |
+|          1 |   0.204 |    0.209 |      0.230 |
+|         10 |   2.563 |    0.630 |      0.284 |
+|        100 |  21.061 |    2.855 |      0.396 |
+|       1000 | 178.222 |   26.549 |      1.229 |
+
+<BenchmarkChart
+  title="Adding 1,024 elements, by number of dispatches"
+  xKey="dispatches"
+  xUnit="dispatches"
+  series={[
+    { key: "sync", name: "A. Sync", color: "#338ced" },
+    { key: "async", name: "B. Async", color: "#e76624" },
+    { key: "batched", name: "C. Batched", color: "#00a888" },
+  ]}
+  rows={[
+    { dispatches: 1, sync: 0.204, async: 0.209, batched: 0.23 },
+    { dispatches: 10, sync: 2.563, async: 0.63, batched: 0.284 },
+    { dispatches: 100, sync: 21.061, async: 2.855, batched: 0.396 },
+    { dispatches: 1000, sync: 178.222, async: 26.549, batched: 1.229 },
+  ]}
+/>
+
+With 1000 dispatches, A takes 178 ms and C takes 1.2 ms. The kernel is tiny here, so pretty much all of A's time is just the CPU and GPU waiting on each other.
+
+## 1,048,576 elements
+
+| Dispatches | A. Sync | B. Async | C. Batched |
+| ---------: | ------: | -------: | ---------: |
+|          1 |   0.391 |    0.385 |      0.376 |
+|         10 |   3.345 |    1.870 |      1.637 |
+|        100 |  35.419 |   18.526 |     14.820 |
+|       1000 | 380.960 |  177.834 |    145.507 |
+
+<BenchmarkChart
+  title="Adding 1,048,576 elements, by number of dispatches"
+  xKey="dispatches"
+  xUnit="dispatches"
+  series={[
+    { key: "sync", name: "A. Sync", color: "#338ced" },
+    { key: "async", name: "B. Async", color: "#e76624" },
+    { key: "batched", name: "C. Batched", color: "#00a888" },
+  ]}
+  rows={[
+    { dispatches: 1, sync: 0.391, async: 0.385, batched: 0.376 },
+    { dispatches: 10, sync: 3.345, async: 1.87, batched: 1.637 },
+    { dispatches: 100, sync: 35.419, async: 18.526, batched: 14.82 },
+    { dispatches: 1000, sync: 380.96, async: 177.834, batched: 145.507 },
+  ]}
+/>
+
+Batching still helps here but a lot less, 381 ms vs 146 ms. Each kernel now has actual work to do, and batching only gets rid of the waiting, not the work.
+
+## Time per dispatch
+
+Now if we divide the 1000 dispatch times by 1000, we get how long one dispatch takes (in µs, 1 ms = 1000 µs).
+
+|   Elements | A. Sync | B. Async | C. Batched |
+| ---------: | ------: | -------: | ---------: |
+|      1,024 |  178 µs |    27 µs |     1.2 µs |
+|  1,048,576 |  381 µs |   178 µs |     146 µs |
+
+B is in the middle because it stops waiting, but every command buffer still has to be submitted and scheduled on its own, and that costs around 27 µs each.
+
+## What the numbers tell us
+
+In a transformer most operations are small like our 1,024 case, and there are hundreds of them per token. So that's where batching helps the most. For the big arrays batching can't do much, since most of the time there is the kernel actually reading and writing memory, but that's a topic for another day.
+
+# Wrapping up
+
+We looked at three ways of sending work to the GPU and tried all of them with our add kernel. Waiting after every dispatch is really slow when the kernels are small, and just putting everything in one command buffer took 1000 dispatches from 178 ms down to 1.2 ms.
+
+Thanks for reading!
