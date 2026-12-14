@@ -174,10 +174,10 @@ Batching still helps here but a lot less, 381 ms vs 146 ms. Each kernel now has 
 
 Now if we divide the 1000 dispatch times by 1000, we get how long one dispatch takes (in µs, 1 ms = 1000 µs).
 
-|   Elements | A. Sync | B. Async | C. Batched |
-| ---------: | ------: | -------: | ---------: |
-|      1,024 |  178 µs |    27 µs |     1.2 µs |
-|  1,048,576 |  381 µs |   178 µs |     146 µs |
+|  Elements | A. Sync | B. Async | C. Batched |
+| --------: | ------: | -------: | ---------: |
+|     1,024 |  178 µs |    27 µs |     1.2 µs |
+| 1,048,576 |  381 µs |   178 µs |     146 µs |
 
 B is in the middle because it stops waiting, but every command buffer still has to be submitted and scheduled on its own, and that costs around 27 µs each.
 
